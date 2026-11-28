@@ -1,6 +1,7 @@
 package com.realphysics.physics;
 
 import com.realphysics.config.PhysicsConfig;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import org.joml.Matrix3d;
 import org.joml.Quaterniond;
@@ -11,6 +12,7 @@ public class RigidBody {
     public final int id;
     public final BlockState blockState;
     public final MaterialPhysics.Properties material;
+    public final boolean isSlime;
 
     // Estado atual e estado anterior (para interpolacao ultra suave no renderizador)
     public final Vector3d position = new Vector3d();
@@ -57,7 +59,15 @@ public class RigidBody {
     public boolean dirtyNetwork = true;
     public double lastImpactSpeed = 0.0;
 
-    // Matriz temporaria reutilizavel (evita alocacao de memoria no loop de fisica)
+    // Fisica especial de adesao viscosa para Slime / Mel
+    public boolean stuck = false;
+    public final Vector3d stuckNormal = new Vector3d();
+    public BlockPos stuckSupportPos = null;
+    public int stuckToBodyId = -1;
+    public double stuckTimer = 0.0;
+    public double slimeDripCooldown = 0.0;
+
+    // Matrizes temporarias reutilizaveis
     private final Matrix3d tempMat = new Matrix3d();
     private final Matrix3d tempRotT = new Matrix3d();
 
@@ -65,6 +75,8 @@ public class RigidBody {
         this.id = id;
         this.blockState = blockState;
         this.material = MaterialPhysics.getProperties(blockState);
+        this.isSlime = (this.material.category == MaterialPhysics.MaterialCategory.SLIME
+                || this.material.category == MaterialPhysics.MaterialCategory.HONEY);
         this.scale = Math.max(0.25, Math.min(1.0, scale));
 
         this.position.set(startPos);
@@ -79,7 +91,6 @@ public class RigidBody {
         this.mass = Math.max(0.15, this.material.density * volume);
         this.invMass = 1.0 / this.mass;
 
-        // Tensor de inercia de paralelepipedo solido: I = (1/12) * m * (a^2 + b^2)
         double sx = 2.0 * halfExtents.x;
         double sy = 2.0 * halfExtents.y;
         double sz = 2.0 * halfExtents.z;
@@ -90,6 +101,13 @@ public class RigidBody {
 
         this.maxLifetimeSeconds = PhysicsConfig.bodyLifetimeSeconds;
         updateDerivedData();
+    }
+
+    public void clearStick() {
+        this.stuck = false;
+        this.stuckSupportPos = null;
+        this.stuckToBodyId = -1;
+        this.stuckTimer = 0.0;
     }
 
     public void savePreviousState() {
@@ -105,7 +123,6 @@ public class RigidBody {
         rotMatrix.getColumn(1, axisY);
         rotMatrix.getColumn(2, axisZ);
 
-        // I_world^-1 = R * I_local^-1 * R^T
         tempMat.set(
                 rotMatrix.m00 * localInvInertia.x, rotMatrix.m01 * localInvInertia.x, rotMatrix.m02 * localInvInertia.x,
                 rotMatrix.m10 * localInvInertia.y, rotMatrix.m11 * localInvInertia.y, rotMatrix.m12 * localInvInertia.y,
@@ -114,7 +131,6 @@ public class RigidBody {
         rotMatrix.transpose(tempRotT);
         tempMat.mul(tempRotT, invInertiaWorld);
 
-        // Atualiza AABB envolvente exata da caixa rotacionada
         double ex = Math.abs(axisX.x) * halfExtents.x + Math.abs(axisY.x) * halfExtents.y + Math.abs(axisZ.x) * halfExtents.z;
         double ey = Math.abs(axisX.y) * halfExtents.x + Math.abs(axisY.y) * halfExtents.y + Math.abs(axisZ.y) * halfExtents.z;
         double ez = Math.abs(axisX.z) * halfExtents.x + Math.abs(axisY.z) * halfExtents.y + Math.abs(axisZ.z) * halfExtents.z;
@@ -150,7 +166,6 @@ public class RigidBody {
         double rx = worldPoint.x - position.x;
         double ry = worldPoint.y - position.y;
         double rz = worldPoint.z - position.z;
-        // torque = r x F
         torqueAccum.add(
                 ry * force.z - rz * force.y,
                 rz * force.x - rx * force.z,
@@ -164,7 +179,6 @@ public class RigidBody {
         }
         velocity.fma(invMass, impulse);
 
-        // deltaOmega = I_world^-1 * (r x J)
         double tx = contactOffset.y * impulse.z - contactOffset.z * impulse.y;
         double ty = contactOffset.z * impulse.x - contactOffset.x * impulse.z;
         double tz = contactOffset.x * impulse.y - contactOffset.y * impulse.x;
@@ -183,7 +197,6 @@ public class RigidBody {
     }
 
     public void getPointVelocity(Vector3d r, Vector3d dest) {
-        // v_p = v + omega x r
         dest.set(
                 velocity.x + (angularVelocity.y * r.z - angularVelocity.z * r.y),
                 velocity.y + (angularVelocity.z * r.x - angularVelocity.x * r.z),
@@ -192,7 +205,6 @@ public class RigidBody {
     }
 
     public double getAngularFactor(Vector3d r, Vector3d axis) {
-        // ((I^-1 * (r x n)) x r) . n
         double cx = r.y * axis.z - r.z * axis.y;
         double cy = r.z * axis.x - r.x * axis.z;
         double cz = r.x * axis.y - r.y * axis.x;
@@ -215,7 +227,6 @@ public class RigidBody {
             return;
         }
 
-        // Integracao semi-implicita de Euler para velocidades
         velocity.fma(invMass * dt, forceAccum);
 
         double ax = invInertiaWorld.m00 * torqueAccum.x + invInertiaWorld.m10 * torqueAccum.y + invInertiaWorld.m20 * torqueAccum.z;
@@ -223,13 +234,12 @@ public class RigidBody {
         double az = invInertiaWorld.m02 * torqueAccum.x + invInertiaWorld.m12 * torqueAccum.y + invInertiaWorld.m22 * torqueAccum.z;
         angularVelocity.add(ax * dt, ay * dt, az * dt);
 
-        // Arrasto aerodinamico e amortecimento natural
-        double linDamp = Math.max(0.0, 1.0 - (material.airDrag + (inWater ? 2.6 : 0.08)) * dt);
-        double angDamp = Math.max(0.0, 1.0 - (material.airDrag * 1.5 + (inWater ? 3.2 : 0.22)) * dt);
+        double extraVisc = stuck ? 5.2 : 0.0;
+        double linDamp = Math.max(0.0, 1.0 - (material.airDrag + (inWater ? 2.6 : 0.08) + extraVisc) * dt);
+        double angDamp = Math.max(0.0, 1.0 - (material.airDrag * 1.5 + (inWater ? 3.2 : 0.22) + extraVisc * 1.4) * dt);
         velocity.mul(linDamp);
         angularVelocity.mul(angDamp);
 
-        // Limite de seguranca contra explosoes numericas
         double maxSpeed = 42.0;
         double speedSq = velocity.lengthSquared();
         if (speedSq > maxSpeed * maxSpeed) {
@@ -253,7 +263,6 @@ public class RigidBody {
 
         position.fma(dt, velocity);
 
-        // Derivada exata de quaternio: q' = 0.5 * (omega, 0) * q
         double halfDt = 0.5 * dt;
         double wx = angularVelocity.x * halfDt;
         double wy = angularVelocity.y * halfDt;
@@ -280,15 +289,14 @@ public class RigidBody {
             sleepTimer = 0.0;
             return;
         }
-        if (sleeping) {
+        if (sleeping || (isSlime && stuck && Math.abs(stuckNormal.y) < 0.7)) {
             return;
         }
 
         double linSq = velocity.lengthSquared();
         double angSq = angularVelocity.lengthSquared();
 
-        // So entra em sono quando realmente apoiado e quase totalmente imovel
-        if (onGround && !inWater && linSq < 0.018 && angSq < 0.035) {
+        if ((onGround || stuck) && !inWater && linSq < 0.018 && angSq < 0.035) {
             sleepTimer += dt;
             if (sleepTimer >= 0.65) {
                 sleeping = true;
@@ -326,7 +334,6 @@ public class RigidBody {
             return 0.0f;
         }
         float t = (float) (remaining / 1.2);
-        // Curva suave de encolhimento no final da vida util
         return (float) scale * (t * t * (3.0f - 2.0f * t));
     }
-          }
+}
