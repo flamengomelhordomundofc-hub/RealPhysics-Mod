@@ -7,6 +7,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.Entity;
@@ -18,7 +19,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import org.joml.Quaterniond;
 import org.joml.Vector3d;
 
 import java.util.ArrayList;
@@ -35,9 +35,13 @@ public class PhysicsWorld {
     private static final AtomicInteger NEXT_ID = new AtomicInteger(1);
 
     private final List<RigidBody> bodies = new ArrayList<>();
+    private final Map<Integer, RigidBody> bodiesById = new HashMap<>();
     private final List<CollisionDetector.Contact> contacts = new ArrayList<>(256);
     private final Map<Long, List<RigidBody>> spatialGrid = new HashMap<>();
     private final Set<Long> testedPairs = new HashSet<>();
+
+    // Rastreia a posicao real de entidades no tick anterior para medir velocidade exata ao andar
+    private final Map<Integer, Vector3d> prevEntityPositions = new HashMap<>();
 
     private int tickCounter = 0;
 
@@ -58,9 +62,9 @@ public class PhysicsWorld {
     }
 
     public void clear(ServerLevel level) {
-        if (!bodies.isEmpty()) {
-            bodies.clear();
-        }
+        bodies.clear();
+        bodiesById.clear();
+        prevEntityPositions.clear();
         PhysicsNetwork.sendClearAll(level);
     }
 
@@ -76,7 +80,6 @@ public class PhysicsWorld {
             return null;
         }
 
-        // Garante respeito rigoroso ao limite configurado de objetos fisicos
         enforceBodyLimit(level);
 
         int id = NEXT_ID.getAndIncrement();
@@ -88,7 +91,6 @@ public class PhysicsWorld {
             body.angularVelocity.set(initialAngularVelocity);
         }
 
-        // Pequena rotacao inicial natural para evitar quedas roboticas perfeitamente verticais
         if (scale < 0.99) {
             double rx = (level.random.nextDouble() - 0.5) * 0.4;
             double ry = (level.random.nextDouble() - 0.5) * 0.6;
@@ -99,6 +101,7 @@ public class PhysicsWorld {
         }
 
         bodies.add(body);
+        bodiesById.put(body.id, body);
         PhysicsNetwork.sendSpawnBody(level, body);
         return body;
     }
@@ -114,7 +117,6 @@ public class PhysicsWorld {
         int removedIdx = 0;
 
         for (int k = 0; k < toRemoveCount && !bodies.isEmpty(); k++) {
-            // Prioriza remover o objeto dormindo mais antigo; se nenhum estiver dormindo, remove o mais antigo
             int victimIndex = 0;
             double bestScore = -1.0;
             for (int i = 0; i < bodies.size(); i++) {
@@ -126,6 +128,7 @@ public class PhysicsWorld {
                 }
             }
             RigidBody victim = bodies.remove(victimIndex);
+            bodiesById.remove(victim.id);
             removedIds[removedIdx++] = victim.id;
         }
 
@@ -152,6 +155,9 @@ public class PhysicsWorld {
             double dz = body.position.z - cz;
             if (dx * dx + dy * dy + dz * dz <= radSq) {
                 body.wakeUp();
+                if (body.stuck && pos.equals(body.stuckSupportPos)) {
+                    body.clearStick();
+                }
             }
         }
     }
@@ -183,6 +189,7 @@ public class PhysicsWorld {
                     (level.random.nextDouble() - 0.5) * 0.4,
                     (level.random.nextDouble() - 0.5) * 0.4
             );
+            body.clearStick();
             body.wakeUp();
             body.applyImpulse(impulse, hitOffset);
         }
@@ -199,16 +206,16 @@ public class PhysicsWorld {
             return;
         }
 
-        // Vento influencia itens caidos leves ao ar livre a cada 2 ticks
         if (tickCounter % 2 == 0 && PhysicsConfig.windIntensity > 0.05) {
             applyWindToDroppedItems(level, players);
         }
 
         if (bodies.isEmpty()) {
+            prevEntityPositions.clear();
             return;
         }
 
-        final double tickDt = 0.05; // 20 TPS do Minecraft
+        final double tickDt = 0.05;
         final int substeps = PhysicsConfig.physicsQuality.substeps;
         final double subDt = tickDt / substeps;
         final int solverIterations = PhysicsConfig.physicsQuality.solverIterations;
@@ -219,11 +226,13 @@ public class PhysicsWorld {
         List<RigidBody> activeBodies = new ArrayList<>(bodies.size());
         List<Integer> removedIds = new ArrayList<>();
 
-        // 1. Filtra por distancia do jogador e tempo de vida
         for (int i = bodies.size() - 1; i >= 0; i--) {
             RigidBody body = bodies.get(i);
             body.ageSeconds += tickDt;
             body.lastImpactSpeed = 0.0;
+            if (body.slimeDripCooldown > 0.0) {
+                body.slimeDripCooldown -= tickDt;
+            }
 
             double minDistSq = Double.MAX_VALUE;
             for (int p = 0; p < players.size(); p++) {
@@ -243,6 +252,7 @@ public class PhysicsWorld {
                     || minDistSq > despawnDistSq) {
                 removedIds.add(body.id);
                 bodies.remove(i);
+                bodiesById.remove(body.id);
                 continue;
             }
 
@@ -253,15 +263,12 @@ public class PhysicsWorld {
         }
 
         if (!activeBodies.isEmpty()) {
-            // 2. Interacao com entidades (jogadores e mobs podem empurrar blocos e sofrer impacto)
             interactWithEntities(level, activeBodies);
 
-            // 3. Substeps fisicos de alta precisao
             for (int step = 0; step < substeps; step++) {
                 stepSimulation(level, activeBodies, subDt, solverIterations);
             }
 
-            // 4. Efeitos pos-impacto (sons, poeira, estilhacamento de vidro/gelo) e atualizacao de sono
             for (int i = activeBodies.size() - 1; i >= 0; i--) {
                 RigidBody body = activeBodies.get(i);
                 handleImpactEffects(level, body);
@@ -269,11 +276,15 @@ public class PhysicsWorld {
                 if (!body.alive) {
                     removedIds.add(body.id);
                     bodies.remove(body);
+                    bodiesById.remove(body.id);
                 }
             }
         }
 
-        // 5. Sincronizacao de rede eficiente (apenas objetos alterados/ativos)
+        if (tickCounter % 40 == 0 && prevEntityPositions.size() > 64) {
+            prevEntityPositions.clear();
+        }
+
         if (!removedIds.isEmpty()) {
             int[] arr = new int[removedIds.size()];
             for (int i = 0; i < removedIds.size(); i++) {
@@ -298,7 +309,6 @@ public class PhysicsWorld {
     private void stepSimulation(ServerLevel level, List<RigidBody> activeBodies, double dt, int solverIterations) {
         double gravity = PhysicsConfig.getGravityAcceleration();
 
-        // Fase A: Forcas externas (Gravidade, Agua, Vento) e integracao de velocidades
         for (int i = 0; i < activeBodies.size(); i++) {
             RigidBody body = activeBodies.get(i);
             body.onGround = false;
@@ -308,15 +318,28 @@ public class PhysicsWorld {
                 continue;
             }
 
-            // Gravidade
-            body.applyForce(0.0, -body.mass * gravity, 0.0);
+            // Fisica de adesao da Slime em paredes, tetos e outros corpos
+            if (body.isSlime) {
+                updateSlimeAdhesion(level, body, gravity, dt);
+            }
 
-            // Agua: flutuabilidade de Arquimedes + correnteza + torque suave
+            // Gravidade (parcialmente compensada se a slime estiver grudada numa parede ou teto)
+            double gravFactor = 1.0;
+            if (body.isSlime && body.stuck) {
+                if (body.stuckNormal.y < -0.5) {
+                    // Grudada no teto: quase sem cair, vai cedendo devagar com o tempo
+                    gravFactor = 0.04;
+                } else if (Math.abs(body.stuckNormal.y) < 0.65) {
+                    // Grudada na parede: escorre lentamente para baixo como geleia pegajosa
+                    gravFactor = 0.09;
+                }
+            }
+            body.applyForce(0.0, -body.mass * gravity * gravFactor, 0.0);
+
             if (PhysicsConfig.waterInteraction) {
                 applyFluidForces(level, body, gravity);
             }
 
-            // Vento dinamico
             if (PhysicsConfig.windIntensity > 0.01) {
                 applyWindForce(level, body);
             }
@@ -324,7 +347,6 @@ public class PhysicsWorld {
             body.integrateVelocities(dt);
         }
 
-        // Fase B: Integracao de posicoes e rotacoes
         for (int i = 0; i < activeBodies.size(); i++) {
             RigidBody body = activeBodies.get(i);
             if (!body.sleeping) {
@@ -332,7 +354,6 @@ public class PhysicsWorld {
             }
         }
 
-        // Fase C: Deteccao de colisoes (Terreno + Corpo vs Corpo via grade espacial)
         contacts.clear();
         spatialGrid.clear();
         testedPairs.clear();
@@ -375,19 +396,16 @@ public class PhysicsWorld {
             return;
         }
 
-        // Fase D: Resolucao iterativa de impulsos (Normal + Atrito de Coulomb em 2 eixos)
         for (int iter = 0; iter < solverIterations; iter++) {
             for (int i = 0; i < contacts.size(); i++) {
-                solveContactImpulse(contacts.get(i), iter == 0);
+                solveContactImpulse(level, contacts.get(i), iter == 0);
             }
         }
 
-        // Fase E: Estabilizacao posicional (impede afundamento em pisos e pilhas)
         for (int i = 0; i < contacts.size(); i++) {
             resolvePenetration(contacts.get(i));
         }
 
-        // Atualiza dados derivados apos correcoes posicionais
         for (int i = 0; i < activeBodies.size(); i++) {
             RigidBody body = activeBodies.get(i);
             if (!body.sleeping) {
@@ -396,11 +414,83 @@ public class PhysicsWorld {
         }
     }
 
-    private void solveContactImpulse(CollisionDetector.Contact c, boolean recordImpact) {
+    private void updateSlimeAdhesion(ServerLevel level, RigidBody body, double gravity, double dt) {
+        // 1. Adesao a uma parede ou teto solido
+        if (body.stuck) {
+            body.stuckTimer += dt;
+            if (body.stuckSupportPos == null || !level.isLoaded(body.stuckSupportPos)) {
+                body.clearStick();
+            } else {
+                BlockState support = level.getBlockState(body.stuckSupportPos);
+                double distToSupport = body.position.distance(
+                        body.stuckSupportPos.getX() + 0.5,
+                        body.stuckSupportPos.getY() + 0.5,
+                        body.stuckSupportPos.getZ() + 0.5
+                );
+                if (!support.blocksMotion() || distToSupport > (body.scale + 1.15)) {
+                    body.clearStick();
+                } else {
+                    // Forca de succao mantendo a slime colada na superficie
+                    double pull = body.mass * gravity * 0.45;
+                    body.applyForce(-body.stuckNormal.x * pull, -body.stuckNormal.y * pull, -body.stuckNormal.z * pull);
+
+                    // Pinga pedacos pegajosos de slime enquanto escorre pela parede ou pende do teto
+                    if (body.slimeDripCooldown <= 0.0 && body.stuckNormal.y < 0.5) {
+                        body.slimeDripCooldown = 0.85 + level.random.nextDouble() * 1.1;
+                        PhysicsNetwork.sendBlockImpact(
+                                level, body.blockState,
+                                body.position.x, body.position.y - body.halfExtents.y * 0.6, body.position.z,
+                                2.3, false
+                        );
+                    }
+
+                    // Se estiver pendurada no teto ha muito tempo, acaba desgrudando e caindo
+                    if (body.stuckNormal.y < -0.5 && body.stuckTimer > 7.5) {
+                        body.clearStick();
+                    }
+                }
+            }
+        }
+
+        // 2. Ligacao elastica pegajosa quando a slime agarra outro bloco fisico!
+        if (body.stuckToBodyId != -1) {
+            RigidBody target = bodiesById.get(body.stuckToBodyId);
+            if (target == null || !target.alive) {
+                body.stuckToBodyId = -1;
+            } else {
+                Vector3d delta = new Vector3d(target.position).sub(body.position);
+                double dist = delta.length();
+                double restDist = body.halfExtents.x + target.halfExtents.x + 0.06;
+                if (dist > restDist + 0.95) {
+                    // Esticou demais: rompe a liga pegajosa e solta pedacinhos de slime!
+                    body.stuckToBodyId = -1;
+                    PhysicsNetwork.sendBlockImpact(
+                            level, body.blockState,
+                            0.5 * (body.position.x + target.position.x),
+                            0.5 * (body.position.y + target.position.y),
+                            0.5 * (body.position.z + target.position.z),
+                            3.0, false
+                    );
+                } else if (dist > restDist && dist > 1e-4) {
+                    double stretch = dist - restDist;
+                    double springK = 26.0 * Math.min(body.mass, target.mass);
+                    Vector3d dir = delta.mul(1.0 / dist);
+                    Vector3d relVel = new Vector3d(target.velocity).sub(body.velocity);
+                    double damp = relVel.dot(dir) * 4.5 * Math.min(body.mass, target.mass);
+                    double totalForce = stretch * springK + damp;
+
+                    body.applyForce(dir.x * totalForce, dir.y * totalForce, dir.z * totalForce);
+                    target.wakeUp();
+                    target.applyForce(-dir.x * totalForce, -dir.y * totalForce, -dir.z * totalForce);
+                }
+            }
+        }
+    }
+
+    private void solveContactImpulse(ServerLevel level, CollisionDetector.Contact c, boolean recordImpact) {
         RigidBody a = c.bodyA;
         RigidBody b = c.bodyB;
 
-        // Se colidiu com um corpo dormindo com energia significativa, acorda-o
         if (b != null && b.sleeping && a.velocity.lengthSquared() > 0.15) {
             b.wakeUp();
         } else if (b != null && a.sleeping && b.velocity.lengthSquared() > 0.15) {
@@ -430,21 +520,51 @@ public class PhysicsWorld {
 
         double velAlongNormal = vRel.dot(c.normal);
         if (velAlongNormal > 0.0) {
-            return; // Ja estao se afastando
+            return;
         }
 
+        double impactSpeed = -velAlongNormal;
         if (recordImpact) {
-            double impactSpeed = -velAlongNormal;
             if (impactSpeed > a.lastImpactSpeed) {
                 a.lastImpactSpeed = impactSpeed;
             }
             if (b != null && impactSpeed > b.lastImpactSpeed) {
                 b.lastImpactSpeed = impactSpeed;
             }
+
+            // Slime gruda em paredes, tetos e agarra outros blocos no contato!
+            if (b == null && a.isSlime) {
+                boolean isWallOrCeiling = c.normal.y < 0.55;
+                if (isWallOrCeiling && impactSpeed < 7.5 && !a.stuck) {
+                    a.stuck = true;
+                    a.stuckNormal.set(c.normal);
+                    a.stuckSupportPos = BlockPos.containing(
+                            c.point.x - c.normal.x * 0.25,
+                            c.point.y - c.normal.y * 0.25,
+                            c.point.z - c.normal.z * 0.25
+                    );
+                    a.stuckTimer = 0.0;
+                    a.velocity.mul(0.28);
+                    a.angularVelocity.mul(0.25);
+                    if (impactSpeed > 1.4) {
+                        level.playSound(null, c.point.x, c.point.y, c.point.z,
+                                SoundEvents.SLIME_BLOCK_PLACE, SoundSource.BLOCKS, 0.55f, 1.15f);
+                        PhysicsNetwork.sendBlockImpact(level, a.blockState, c.point.x, c.point.y, c.point.z, 3.8, false);
+                    }
+                }
+            } else if (b != null) {
+                if (a.isSlime && a.stuckToBodyId == -1) {
+                    a.stuckToBodyId = b.id;
+                } else if (b.isSlime && b.stuckToBodyId == -1) {
+                    b.stuckToBodyId = a.id;
+                }
+            }
         }
 
-        // Restituicao (quique) desligada em micro-impactos para empilhamento silencioso e firme
-        double e = (-velAlongNormal > 1.25) ? c.restitution : 0.0;
+        double e = (impactSpeed > 1.25) ? c.restitution : 0.0;
+        if (a.isSlime && a.stuck) {
+            e = 0.08;
+        }
 
         double invMassSum = a.invMass + a.getAngularFactor(rA, c.normal);
         if (b != null) {
@@ -466,7 +586,6 @@ public class PhysicsWorld {
             b.applyImpulse(negImp, rB);
         }
 
-        // Recalcula velocidade relativa para impulso de atrito tangencial
         a.getPointVelocity(rA, vA);
         vRel.set(vA);
         if (b != null) {
@@ -491,7 +610,7 @@ public class PhysicsWorld {
         }
 
         double jt = -vRel.dot(tangent) / invMassT;
-        double maxFriction = jn * c.friction;
+        double maxFriction = jn * (a.isSlime && a.stuck ? Math.max(c.friction, 1.25) : c.friction);
         jt = Math.max(-maxFriction, Math.min(maxFriction, jt));
 
         Vector3d frictionImpulse = new Vector3d(tangent).mul(jt);
@@ -538,7 +657,6 @@ public class PhysicsWorld {
 
         FluidState fluid = level.getFluidState(pos);
         if (fluid.isEmpty()) {
-            // Verifica ligeiramente abaixo do centro para objetos flutuando na superficie
             BlockPos lowerPos = BlockPos.containing(body.position.x, body.minY + 0.12, body.position.z);
             if (level.isLoaded(lowerPos)) {
                 fluid = level.getFluidState(lowerPos);
@@ -567,16 +685,12 @@ public class PhysicsWorld {
             return;
         }
 
-        // Principio de Arquimedes: densidade da agua = 1.0, lava = 1.8
         double fluidDensity = isLava ? 1.8 : 1.02;
         double buoyancyRatio = fluidDensity / Math.max(0.25, body.material.density);
         double buoyancyForce = body.mass * gravity * Math.min(2.4, buoyancyRatio) * submergedFrac;
         body.applyForce(0.0, buoyancyForce, 0.0);
-
-        // Torque estabilizador suave na superficie da agua
         body.angularVelocity.mul(0.96);
 
-        // Correnteza real da agua do Minecraft
         Vec3 flow = fluid.getFlow(level, pos);
         if (flow.lengthSqr() > 1e-4) {
             double flowStrength = (isLava ? 4.0 : 8.5) * submergedFrac * Math.max(0.4, 1.4 / body.material.density);
@@ -594,7 +708,6 @@ public class PhysicsWorld {
         }
 
         double sensitivity = body.material.windSensitivity * (body.inWater ? 0.25 : 1.0);
-        // Velocidade relativa do vento em relacao ao objeto
         double rvx = wind.x - body.velocity.x;
         double rvy = wind.y - body.velocity.y;
         double rvz = wind.z - body.velocity.z;
@@ -603,7 +716,6 @@ public class PhysicsWorld {
         double coeff = 0.55 * sensitivity * areaFactor;
 
         Vector3d force = new Vector3d(rvx * coeff, rvy * coeff * 0.35, rvz * coeff);
-        // Aplica ligeiramente acima do centro para fazer objetos leves tombarem em rajadas fortes
         Vector3d appPoint = new Vector3d(
                 body.position.x,
                 body.position.y + body.halfExtents.y * 0.28,
@@ -612,12 +724,19 @@ public class PhysicsWorld {
         body.applyForceAtWorldPoint(force, appPoint);
     }
 
+    /**
+     * Permite mover, chutar e rolar qualquer bloco fisico apenas andando contra ele!
+     * Mede o deslocamento real da entidade (funciona andando devagar ou correndo no servidor/singleplayer).
+     */
     private void interactWithEntities(ServerLevel level, List<RigidBody> activeBodies) {
+        Set<Integer> updatedEntitiesThisTick = new HashSet<>();
+        Map<Integer, Vector3d> frameVelocities = new HashMap<>();
+
         for (int i = 0; i < activeBodies.size(); i++) {
             RigidBody body = activeBodies.get(i);
             AABB searchBox = new AABB(
-                    body.minX - 0.18, body.minY - 0.12, body.minZ - 0.18,
-                    body.maxX + 0.18, body.maxY + 0.18, body.maxZ + 0.18
+                    body.minX - 0.32, body.minY - 0.16, body.minZ - 0.32,
+                    body.maxX + 0.32, body.maxY + 0.24, body.maxZ + 0.32
             );
 
             List<Entity> nearby = level.getEntities((Entity) null, searchBox, e -> e.isAlive() && !e.isSpectator());
@@ -625,6 +744,25 @@ public class PhysicsWorld {
                 Entity entity = nearby.get(eIdx);
                 if (entity instanceof ItemEntity) {
                     continue;
+                }
+
+                int entId = entity.getId();
+                Vector3d walkVel = frameVelocities.get(entId);
+                if (walkVel == null) {
+                    Vector3d currPos = new Vector3d(entity.getX(), entity.getY(), entity.getZ());
+                    Vector3d prevPos = prevEntityPositions.get(entId);
+                    if (prevPos != null) {
+                        walkVel = new Vector3d(currPos).sub(prevPos).mul(20.0);
+                    } else {
+                        Vec3 dm = entity.getDeltaMovement();
+                        walkVel = new Vector3d(dm.x * 20.0, dm.y * 20.0, dm.z * 20.0);
+                    }
+                    if (walkVel.lengthSquared() > 400.0) {
+                        walkVel.zero(); // Ignora teleporte
+                    }
+                    frameVelocities.put(entId, walkVel);
+                    updatedEntitiesThisTick.add(entId);
+                    prevEntityPositions.put(entId, currPos);
                 }
 
                 AABB eb = entity.getBoundingBox();
@@ -645,25 +783,45 @@ public class PhysicsWorld {
                 double ny = dy / dist;
                 double nz = dz / dist;
 
-                Vec3 entVel = entity.getDeltaMovement();
-                double entSpeed = entVel.length();
+                double walkSpeed = Math.sqrt(walkVel.x * walkVel.x + walkVel.z * walkVel.z);
 
-                // Jogador ou mob empurrando o bloco fisico
-                double pushPower = Math.max(0.65, entSpeed * 6.5) * Math.min(2.2, 1.4 / Math.max(0.35, body.mass));
-                Vector3d pushImpulse = new Vector3d(
-                        (nx * 0.7 + entVel.x * 3.0) * pushPower * body.mass,
-                        Math.max(0.15, ny * 0.4) * pushPower * body.mass * 0.45,
-                        (nz * 0.7 + entVel.z * 3.0) * pushPower * body.mass
+                // Se for slime e o jogador encostar, solta pedacos viscosos e da leve resistencia pegajosa!
+                if (body.isSlime) {
+                    if (walkSpeed > 1.8 && body.stuck) {
+                        body.clearStick();
+                    }
+                    if (walkSpeed > 0.8 && body.slimeDripCooldown <= 0.0) {
+                        body.slimeDripCooldown = 0.45;
+                        level.playSound(null, body.position.x, body.position.y, body.position.z,
+                                SoundEvents.SLIME_SQUISH_SMALL, SoundSource.BLOCKS, 0.45f, 1.1f);
+                        PhysicsNetwork.sendBlockImpact(level, body.blockState, body.position.x, body.position.y, body.position.z, 3.2, false);
+                    }
+                }
+
+                // Impulso natural e super responsivo mesmo andando normalmente (sem precisar correr!)
+                double basePush = Math.max(1.35, walkSpeed * 1.15);
+                double massFactor = Math.min(2.4, 1.35 / Math.max(0.30, body.mass));
+                double pushPower = basePush * massFactor;
+
+                double ix = (nx * 1.35 + walkVel.x * 0.55) * pushPower * body.mass;
+                double iy = (0.38 + Math.max(0.0, ny * 0.45)) * pushPower * body.mass * 0.48;
+                double iz = (nz * 1.35 + walkVel.z * 0.55) * pushPower * body.mass;
+
+                // Ponto de impacto deslocado para cima faz o bloco rolar/tombar naturalmente quando chutado!
+                Vector3d hitOffset = new Vector3d(
+                        -nx * body.halfExtents.x * 0.45,
+                        body.halfExtents.y * 0.42,
+                        -nz * body.halfExtents.z * 0.45
                 );
-                Vector3d hitOffset = new Vector3d(-nx * body.halfExtents.x * 0.5, 0.15 * body.scale, -nz * body.halfExtents.z * 0.5);
                 body.wakeUp();
-                body.applyImpulse(pushImpulse, hitOffset);
+                body.applyImpulse(new Vector3d(ix, iy, iz), hitOffset);
 
-                // Bloco pesado caindo rapido sobre uma entidade viva causa impacto e recuo real
+                // Bloco pesado caindo rapido sobre uma entidade viva causa impacto e recuo
                 if (entity instanceof LivingEntity living) {
+                    Vec3 entVel = entity.getDeltaMovement();
                     double relSpeedY = -body.velocity.y;
                     double bodySpeed = body.velocity.length();
-                    if (bodySpeed > 4.2 && body.mass > 0.7) {
+                    if (bodySpeed > 4.2 && body.mass > 0.7 && !body.isSlime) {
                         double knock = Math.min(0.85, (bodySpeed * body.mass) * 0.045);
                         living.setDeltaMovement(entVel.add(-nx * knock, 0.18, -nz * knock));
                         living.hurtMarked = true;
@@ -678,11 +836,20 @@ public class PhysicsWorld {
                 }
             }
         }
+
+        // Atualiza tambem jogadores mesmo fora de contato direto para o proximo tick medir velocidade exata
+        List<ServerPlayer> players = level.players();
+        for (int p = 0; p < players.size(); p++) {
+            ServerPlayer player = players.get(p);
+            if (!updatedEntitiesThisTick.contains(player.getId())) {
+                prevEntityPositions.put(player.getId(), new Vector3d(player.getX(), player.getY(), player.getZ()));
+            }
+        }
     }
 
     private void handleImpactEffects(ServerLevel level, RigidBody body) {
         double speed = body.lastImpactSpeed;
-        if (speed < 3.4) {
+        if (speed < (body.isSlime ? 2.4 : 3.4)) {
             return;
         }
 
@@ -753,4 +920,4 @@ public class PhysicsWorld {
         int hi = Math.max(idA, idB);
         return (((long) lo) << 32) | (hi & 0xFFFFFFFFL);
     }
-        }
+                    }
